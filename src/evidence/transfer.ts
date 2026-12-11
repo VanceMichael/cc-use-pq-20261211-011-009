@@ -1,7 +1,9 @@
-import { hash } from "../wire/frames.js";
+import { hash, scan } from "../wire/frames.js";
 import type { Volume } from "../trials/collect.js";
 import type { Envelope } from "./package.js";
 import { issue } from "./package.js";
+import { review, type ProvisionalReview } from "./receiving.js";
+import { handoverScanBudget } from "./handover.js";
 
 export interface Transfer {
   protocol: "span-transfer/1";
@@ -15,6 +17,24 @@ export interface MaterialView {
   verified: boolean;
   reason?: string;
 }
+export interface GapView {
+  label: string;
+  start: number;
+  end: number;
+  code: "prefix" | "header" | "checksum" | "partial" | "budget";
+}
+export interface BatchReceipt {
+  present: string[];
+  unavailable: string[];
+  damaged: string[];
+  gaps: GapView[];
+  provisional: ProvisionalReview | null;
+  formal: ProvisionalReview | null;
+  accepted: boolean;
+  reason?: string;
+}
+
+export const transferProofLimit = 24 * 1024;
 
 function exact(label: unknown, content: unknown, sha: unknown): Buffer {
   if (typeof label !== "string" || !/^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(label) ||
@@ -79,4 +99,62 @@ export function open(transfer: Transfer): MaterialView {
   } catch (error) {
     return { ...result, reason: (error as Error).message };
   }
+}
+
+/**
+ * Receive a batch that may have several internal gaps or a damaged tail.
+ * Damaged frames never enter the replayed trial; both the provisional and the
+ * formal result report only valid ranges. Every per-file proof delivered with
+ * the receipt is bounded to 24 KiB.
+ */
+export function receive(transfer: Transfer): BatchReceipt {
+  const base: BatchReceipt = {
+    present: [], unavailable: [], damaged: [], gaps: [],
+    provisional: null, formal: null, accepted: false,
+  };
+  if (transfer.protocol !== "span-transfer/1" || transfer.files.length > 32) {
+    return { ...base, reason: "wrong transfer format or count" };
+  }
+  if (!Array.isArray(transfer.envelope.receipt.sources) || transfer.envelope.receipt.sources.length > 32) {
+    return { ...base, reason: "invalid transfer source list" };
+  }
+  const run = transfer.envelope.receipt.run;
+  const expected = new Map(transfer.envelope.receipt.sources.map(row => [row.label, row.fingerprint]));
+  const found = new Set<string>();
+  const volumes: Volume[] = [];
+  let bytes = 0;
+  for (const file of transfer.files) {
+    if (!file || !expected.has(file.label) || expected.get(file.label) !== file.sha || found.has(file.label)) {
+      return { ...base, reason: "transfer directory does not match receipt" };
+    }
+    found.add(file.label);
+    try {
+      const original = exact(file.label, file.data, file.sha);
+      bytes += original.length;
+      if (bytes > 24 * 1024 * 1024) return { ...base, reason: "original material exceeds capacity" };
+      const faults = scan(original, handoverScanBudget).faults;
+      for (const fault of faults) {
+        const gap: GapView = { label: file.label, ...fault };
+        if (Buffer.byteLength(JSON.stringify(gap)) > transferProofLimit) {
+          return { ...base, reason: "gap proof exceeds the 24 KiB proof limit" };
+        }
+        base.gaps.push(gap);
+      }
+      volumes.push({ label: file.label, bytes: original });
+      base.present.push(file.label);
+    } catch {
+      base.damaged.push(file.label);
+    }
+  }
+  base.unavailable = [...expected.keys()].filter(label => !found.has(label));
+  if (base.damaged.length) return { ...base, reason: "damaged member volume" };
+  const provisional = review(volumes, run);
+  base.provisional = provisional;
+  if (base.unavailable.length) return { ...base, reason: "incomplete material" };
+  const formal = review(volumes, run);
+  base.formal = formal;
+  const actual = open(transfer);
+  base.accepted = actual.verified;
+  if (!actual.verified) return { ...base, reason: actual.reason ?? "replay failed" };
+  return base;
 }

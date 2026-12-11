@@ -2,7 +2,9 @@ import { lstat, readFile, writeFile } from "node:fs/promises";
 import { inspect, issue, verify } from "./evidence/package.js";
 import { loadReceipt, loadVolumes, saveReceipt } from "./evidence/files.js";
 import { examine } from "./evidence/examine.js";
-import { open, pack, type Transfer } from "./evidence/transfer.js";
+import { open, pack, receive, type Transfer } from "./evidence/transfer.js";
+import { handover, locateSeal } from "./evidence/handover.js";
+import { review, reviewCompletion } from "./evidence/receiving.js";
 import { capture, parseCatalog, triage } from "./trials/register.js";
 import { quality } from "./trials/quality.js";
 import { compare } from "./trials/compare.js";
@@ -76,7 +78,10 @@ async function catalogCommand(args: string[]): Promise<void> {
 
 async function transferCommand(args: string[]): Promise<void> {
   const [mode, source, id, cap, target] = args;
-  exact(args, mode === "pack" ? 5 : 2);
+  if (mode === "pack") exact(args, 5);
+  else if (mode === "unpack") exact(args, 2);
+  else if (mode === "receive") exact(args, 2);
+  else throw new Error("expected pack, unpack or receive transfer");
   if (mode === "pack") {
     const transfer = pack(await loadVolumes(source), number(id, "run"), number(cap, "capacity"));
     await writeFile(target, JSON.stringify(transfer), { flag: "wx" });
@@ -84,9 +89,15 @@ async function transferCommand(args: string[]): Promise<void> {
   } else {
     const transfer = await data(source, 40 * 1024 * 1024) as Transfer;
     if (!transfer || !Array.isArray(transfer.files) || !transfer.envelope?.receipt) throw new Error("invalid transfer file");
-    const result = open(transfer);
-    if (!result.verified) process.exitCode = 1;
-    output(result);
+    if (mode === "unpack") {
+      const result = open(transfer);
+      if (!result.verified) process.exitCode = 1;
+      output(result);
+    } else {
+      const result = receive(transfer);
+      if (!result.accepted) process.exitCode = 1;
+      output(result);
+    }
   }
 }
 
@@ -104,6 +115,43 @@ async function exportCommand(args: string[]): Promise<void> {
   process.stderr.write(JSON.stringify({ rows: result.rowCount, omitted: result.omitted }) + "\n");
 }
 
+async function custodyCommand(args: string[]): Promise<void> {
+  const [mode, manifest, primary, secondary, cutoff, runId] = args;
+  if (mode === "seal") {
+    exact(args, 3);
+    const certificate = parseHandover(await data(primary, 64 * 1024));
+    output(locateSeal(certificate));
+    return;
+  }
+  exact(args, 6);
+  output(handover(
+    await loadVolumes(manifest),
+    number(runId, "run"),
+    primary,
+    number(secondary, "revision"),
+    number(cutoff, "receipt time", Number.MAX_SAFE_INTEGER),
+  ));
+}
+
+function parseHandover(value: unknown): ReturnType<typeof handover> {
+  if (!value || typeof value !== "object" || (value as { format?: unknown }).format !== "span-handover/1") {
+    throw new Error("invalid handover certificate");
+  }
+  return value as ReturnType<typeof handover>;
+}
+
+async function reviewCommand(args: string[]): Promise<void> {
+  const [mode, manifest, id] = args;
+  if (mode === "review") {
+    exact(args, 3);
+    output(review(await loadVolumes(manifest), number(id, "run")));
+    return;
+  }
+  exact(args, 4);
+  const run = number(id, "run");
+  output(reviewCompletion(await loadVolumes(manifest), await loadVolumes(args[3]), run));
+}
+
 async function main(args: string[]): Promise<void> {
   const [command, manifest, primary, target] = args;
   switch (command) {
@@ -113,8 +161,12 @@ async function main(args: string[]): Promise<void> {
       return checkCommand(args);
     case "register": case "triage":
       return catalogCommand(args);
-    case "pack": case "unpack":
+    case "pack": case "unpack": case "receive":
       return transferCommand(args);
+    case "handover": case "seal":
+      return custodyCommand(args);
+    case "review": case "complete":
+      return reviewCommand(args);
     case "export":
       return exportCommand(args);
     case "convert": {
@@ -160,7 +212,7 @@ async function main(args: string[]): Promise<void> {
       return;
     }
     default:
-      throw new Error("expected preview, quality, issue, verify, trace, compare, register, triage, export, pack, unpack, convert or overlap");
+      throw new Error("expected preview, quality, issue, verify, trace, compare, register, triage, export, pack, unpack, receive, handover, seal, review, complete, convert or overlap");
   }
 }
 

@@ -86,3 +86,44 @@ test("CLI runs custody triage before transfer and independently reopens it", asy
   const opened = await cli("unpack", file("transfer.json"));
   assert.deepEqual(JSON.parse(opened.stdout), { present: ["Tape"], unavailable: [], damaged: [], verified: true });
 });
+
+test("CLI reviews valid ranges and reopens the seal original from each handover", async t => {
+  const { file, cli } = await workspace(t);
+  const reviewed = await cli("review", file("manifest.json"), String(run));
+  const ranges = JSON.parse(reviewed.stdout);
+  assert.equal(ranges.canIssue, true);
+  assert.deepEqual(ranges.zones.find((z: { zone: number }) => z.zone === 5).valid, [[10, 22]]);
+  const first = await cli("handover", file("manifest.json"), "Cabin", "1", "28", String(run));
+  await writeFile(file("handover-1.json"), first.stdout);
+  const second = await cli("handover", file("manifest.json"), "Cabin", "2", "31", String(run));
+  await writeFile(file("handover-2.json"), second.stdout);
+  const sealOne = JSON.parse((await cli("seal", file("manifest.json"), file("handover-1.json"))).stdout);
+  const sealTwo = JSON.parse((await cli("seal", file("manifest.json"), file("handover-2.json"))).stdout);
+  assert.ok(sealOne.frame && sealOne.volume === "Tape");
+  assert.deepEqual(sealOne, sealTwo);
+  assert.ok(Buffer.byteLength(JSON.stringify(sealOne)) <= 24 * 1024);
+  await cli("pack", file("manifest.json"), String(run), "33000", file("transfer.json"));
+  const received = await cli("receive", file("transfer.json"));
+  const batch = JSON.parse(received.stdout);
+  assert.equal(batch.accepted, true);
+  assert.deepEqual(batch.formal.zones.map((z: { zone: number }) => z.zone), [5, 6]);
+});
+
+test("CLI completion review reports the interval filled by a late member volume", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "span-review-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const path = (name: string) => join(folder, name);
+  const rows = records();
+  const early = volume("Early", rows.filter(row => !(row.kind === "sample" && row.probe === 1 && row.at === 14)));
+  const late = volume("Late", [{ kind: "sample", run, probe: 1, at: 14, reading: 35 }]);
+  await writeFile(path("early.bin"), early.bytes);
+  await writeFile(path("late.bin"), late.bytes);
+  await writeFile(path("early.json"), JSON.stringify([{ label: "Early", file: "early.bin" }]));
+  await writeFile(path("both.json"), JSON.stringify([
+    { label: "Early", file: "early.bin" }, { label: "Late", file: "late.bin" },
+  ]));
+  const cli = (...args: string[]) => exec(process.execPath, ["dist/src/cli.js", ...args]);
+  const result = JSON.parse((await cli("complete", path("early.json"), String(run), path("both.json"))).stdout);
+  assert.deepEqual(result.filled, [{ zone: 5, from: 14, to: 18 }]);
+  assert.deepEqual(result.stillBlocked, []);
+});
